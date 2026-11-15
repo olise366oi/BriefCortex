@@ -108,6 +108,75 @@ class BriefingJobStatus(str, Enum):
     FAILED = "failed"
 
 
+class BriefingProgressStage(str, Enum):
+    """Ordered stages the job reports while a brief is being built."""
+
+    QUEUED = "queued"
+    IDENTIFYING = "identifying"
+    GATHERING = "gathering"
+    STRUCTURING = "structuring"
+    REUSING = "reusing"
+    WRITING_FINDINGS = "writing_findings"
+    WRITING_ANALYSIS = "writing_analysis"
+    WRITING_RECOMMENDATION = "writing_recommendation"
+
+
+# Human labels for each stage. Kept next to the enum so the UI and the worker
+# cannot drift apart on wording.
+PROGRESS_STAGE_LABELS: dict[BriefingProgressStage, str] = {
+    BriefingProgressStage.QUEUED: "Waiting to start",
+    BriefingProgressStage.IDENTIFYING: "Identifying the company",
+    BriefingProgressStage.GATHERING: "Gathering coverage",
+    BriefingProgressStage.STRUCTURING: "Structuring evidence",
+    BriefingProgressStage.REUSING: "Reusing a matching brief",
+    BriefingProgressStage.WRITING_FINDINGS: "Writing findings",
+    BriefingProgressStage.WRITING_ANALYSIS: "Writing analysis",
+    BriefingProgressStage.WRITING_RECOMMENDATION: "Writing recommendation",
+}
+
+
+class ProgressArtifactKind(str, Enum):
+    """What the live progress line is showing right now."""
+
+    QUERY = "query"
+    URL = "url"
+    FACT = "fact"
+
+
+class BriefingProgressArtifact(BaseModel):
+    """The concrete thing the pipeline just touched — a query, URL, or fact."""
+
+    kind: ProgressArtifactKind
+    url: Optional[str] = None
+    title: Optional[str] = None
+    text: Optional[str] = None
+
+
+class BriefingProgressStats(BaseModel):
+    """Light counters beside the artifact; never the only thing shown."""
+
+    round: Optional[int] = None
+    urls: Optional[int] = None
+    facts: Optional[int] = None
+
+
+class BriefingProgress(BaseModel):
+    """What the job is doing right now, for the polling UI.
+
+    ``artifact`` is the meat (URL / fact / query). ``detail`` mirrors it as one
+    line so a client that only renders detail still has something to read.
+    ``headline`` is the short verb phrase above the artifact.
+    """
+
+    stage: BriefingProgressStage
+    label: str
+    headline: Optional[str] = None
+    artifact: Optional[BriefingProgressArtifact] = None
+    stats: Optional[BriefingProgressStats] = None
+    detail: Optional[str] = None
+    updated_at: datetime
+
+
 class Claim(BaseModel):
     """One reported development, with the day it was reported.
 
@@ -329,6 +398,7 @@ class BriefingStatusResponse(BaseModel):
     meeting_purpose: str
     report: Optional[BriefingReport] = None
     evidence: Optional[EvidenceSummary] = None
+    progress: Optional[BriefingProgress] = None
     error: Optional[str] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None

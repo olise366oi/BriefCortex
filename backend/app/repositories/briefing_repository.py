@@ -55,6 +55,7 @@ class BriefingRepository:
         own_company_name: Optional[str] = None,
         own_company_ticker: Optional[str] = None,
         own_company_source: Optional[str] = None,
+        progress: Optional[dict[str, Any]] = None,
     ) -> BriefingRecord:
         record = BriefingRecord(
             company_name=company_name,
@@ -68,6 +69,7 @@ class BriefingRepository:
             own_company_name=own_company_name or None,
             own_company_ticker=own_company_ticker or None,
             own_company_source=own_company_source or None,
+            progress=progress,
         )
         self.db.add(record)
         self.db.commit()
@@ -150,8 +152,10 @@ class BriefingRepository:
         status: Optional[str] = None,
         report: Optional[dict[str, Any]] = None,
         evidence: Optional[dict[str, Any]] = None,
+        progress: Optional[dict[str, Any]] = None,
         error: Optional[str] = None,
         evidence_fingerprint: Optional[str] = None,
+        clear_progress: bool = False,
     ) -> Optional[BriefingRecord]:
         record = self.get_by_id(briefing_id)
         if record is None:
@@ -163,6 +167,10 @@ class BriefingRepository:
             record.report = report
         if evidence is not None:
             record.evidence = evidence
+        if progress is not None:
+            record.progress = progress
+        if clear_progress:
+            record.progress = None
         if error is not None:
             record.error = error
         if evidence_fingerprint is not None:

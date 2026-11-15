@@ -66,6 +66,7 @@ from app.services.media_trust import (
     order_by_trust,
     resolve_policy,
 )
+from app.services.job_progress import report_fact, report_query, report_url
 from app.services.logger_service import get_logger
 from app.services.publisher_filter import (
     extract_clean_text,
@@ -164,6 +165,7 @@ async def _search_query(
     coverage ledger can say retrieval was cut off rather than empty.
     """
     try:
+        report_query(query)
         return await asyncio.to_thread(
             tavily_search, query, start_date, end_date, company_name, domains, aliases, dated
         )
@@ -189,6 +191,8 @@ def _merge_batch(merged: List[dict], seen_urls: set, batch: List[dict]) -> int:
         seen_urls.add(url)
         merged.append(result)
         added += 1
+        title = str(result.get("title") or "").strip() or None
+        report_url(url, title=title)
     return added
 
 
@@ -602,6 +606,9 @@ async def _search_plan(
         take = pending[:MAX_EXTRA_QUERIES]
         pending = pending[MAX_EXTRA_QUERIES:]
 
+        if take:
+            report_query(take[0], round_number=round_index)
+
         _kept, usable, added = await _run_round(
             take, plan.domains, start_date, end_date, company_name,
             merged, seen_urls, aliases, failures=failures,
@@ -894,6 +901,9 @@ def _collect_hard_facts(
                 len(seen_publishers), publisher, len(hard_facts),
             )
 
+        title = str(article["result"].get("title") or "").strip() or None
+        report_url(str(source_url), title=title, force=True)
+
         stats["extracted"] += 1
         texts = extract_hard_facts(clean_text)
 
@@ -933,6 +943,8 @@ def _collect_hard_facts(
             fact_item = _build_fact_item(text, source_url, publish_date)
             if fact_item is None:
                 continue
+
+            report_fact(text, url=str(source_url))
 
             key = dedup_key(text)
             if key in fact_index:

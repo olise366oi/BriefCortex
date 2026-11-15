@@ -1,13 +1,14 @@
 # /backend/app/services/analysis.py
 from __future__ import annotations
 
-from typing import Optional
+from typing import Callable, Optional
 
 from openai import AsyncOpenAI
 from pydantic import ValidationError
 
 from app.models.briefing import (
     AuditRemoval,
+    BriefingProgressStage,
     BriefingReport,
     ExecutiveSummary,
     LooseClaim,
@@ -164,6 +165,7 @@ async def generate_briefing_report(
     description: str = "",
     own_profile: Optional[str] = None,
     own_company_block: str = "",
+    on_progress: Optional[Callable[[BriefingProgressStage, Optional[str]], None]] = None,
 ) -> BriefingReport:
     """Generate a validated BriefingReport, in three stages.
 
@@ -179,6 +181,9 @@ async def generate_briefing_report(
     ``own_profile`` describes the caller's own side. It reaches the recommendation
     stage and nothing earlier: what we are is legitimate input to what to ask for,
     and illegitimate input to what the evidence says.
+
+    ``on_progress`` is called before each writing stage so the job row can expose
+    an honest label to the polling UI.
     """
     logger.info(
         "Analysis started | company_id=%s | purpose=%r | mode=%s | hard_facts=%s | "
@@ -206,11 +211,16 @@ async def generate_briefing_report(
     )
     logger.info("Gateway cache headers | %s", gateway_headers)
 
+    def _mark(stage: BriefingProgressStage, detail: Optional[str] = None) -> None:
+        if on_progress is not None:
+            on_progress(stage, detail)
+
     # ---- stage 1: findings -------------------------------------------------
     # A later brief for the same company extends the earlier one instead of
     # starting from nothing. The earlier findings reached this stage and no
     # other: stages 2 and 3 write a fresh judgement, so passing the old one
     # further would anchor the new reading to it.
+    _mark(BriefingProgressStage.WRITING_FINDINGS)
     previous_block = render_previous_reading(previous)
     findings_input = render_findings_input(
         fact_base, meeting_purpose, company, previous_block=previous_block
@@ -258,6 +268,7 @@ async def generate_briefing_report(
         )
 
     # ---- stage 2: analysis, reading only the surviving findings ----------
+    _mark(BriefingProgressStage.WRITING_ANALYSIS)
     quote_text = fact_base.quote.content if fact_base.quote is not None else None
     analysis_input = render_analysis_input(
         audited.news.items,
@@ -275,6 +286,7 @@ async def generate_briefing_report(
     audited = audited.model_copy(update={"analysis": analysis_out.analysis})
 
     # ---- stage 3: recommendation, reasoning over the assessment ----------
+    _mark(BriefingProgressStage.WRITING_RECOMMENDATION)
     recommendation_input = render_recommendation_input(
         analysis_out.analysis,
         meeting_purpose,

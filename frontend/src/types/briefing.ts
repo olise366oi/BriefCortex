@@ -27,6 +27,45 @@ export type BriefingJobStatus =
   | "completed"
   | "failed";
 
+/** Ordered stages the job reports while a brief is being built. */
+export type BriefingProgressStage =
+  | "queued"
+  | "identifying"
+  | "gathering"
+  | "structuring"
+  | "reusing"
+  | "writing_findings"
+  | "writing_analysis"
+  | "writing_recommendation";
+
+export type ProgressArtifactKind = "query" | "url" | "fact";
+
+export interface BriefingProgressArtifact {
+  kind: ProgressArtifactKind;
+  url?: string | null;
+  title?: string | null;
+  text?: string | null;
+}
+
+export interface BriefingProgressStats {
+  round?: number | null;
+  urls?: number | null;
+  facts?: number | null;
+}
+
+export interface BriefingProgress {
+  stage: BriefingProgressStage;
+  label: string;
+  /** Short verb phrase above the artifact (e.g. "Reading article"). */
+  headline?: string | null;
+  /** Concrete thing just touched — query, URL, or fact. */
+  artifact?: BriefingProgressArtifact | null;
+  stats?: BriefingProgressStats | null;
+  /** One-line fallback mirroring the artifact for simple clients. */
+  detail?: string | null;
+  updated_at: string;
+}
+
 export interface Claim {
   claim: string;
   source_url: string;
@@ -143,6 +182,7 @@ export interface BriefingStatusResponse {
   meeting_purpose: string;
   report: BriefingReport | null;
   evidence: EvidenceSummary | null;
+  progress?: BriefingProgress | null;
   error: string | null;
   created_at?: string | null;
   updated_at?: string | null;

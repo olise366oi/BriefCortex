@@ -41,6 +41,9 @@ class BriefingRecord(Base):
     # "retrieval" reads the market; "internal" means the caller supplies material.
     own_company_source: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    # Live stage the job is in while processing. Written by the worker so the
+    # poll can show an honest label instead of inventing one client-side.
+    progress: Mapped[Optional[Dict[str, Any]]] = mapped_column(JsonColumn, nullable=True)
     report: Mapped[Optional[Dict[str, Any]]] = mapped_column(JsonColumn, nullable=True)
     # Provenance stored beside the report: the conflicts the engine found and
     # the commentary the fact split withheld from the model.

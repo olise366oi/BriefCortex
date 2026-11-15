@@ -305,6 +305,38 @@ body {
     mask-image: linear-gradient(to right, black 75%, transparent 98%);
     -webkit-mask-image: linear-gradient(to right, black 75%, transparent 98%);
   }
+
+  .progress-spinner {
+    width: 1.05rem;
+    height: 1.05rem;
+    border-radius: 9999px;
+    border: 2px solid rgba(43, 35, 80, 0.15);
+    border-top-color: #5bc3ff;
+    animation: progressSpin 0.7s linear infinite;
+    flex-shrink: 0;
+  }
+
+  .progress-tick {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 1.05rem;
+    height: 1.05rem;
+    border-radius: 9999px;
+    background: #ebfbf5;
+    color: #1a9a6c;
+    font-size: 0.7rem;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+
+  .progress-step-done {
+    animation: progressCollapse 280ms ease-out both;
+  }
+
+  .progress-step-active {
+    animation: progressExpand 320ms ease-out both;
+  }
 }
 
 @keyframes clayPulse {
@@ -316,5 +348,33 @@ body {
   50% {
     opacity: 0.95;
     transform: scale(1.006);
+  }
+}
+
+@keyframes progressSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes progressCollapse {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes progressExpand {
+  from {
+    opacity: 0.55;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
   }
 }

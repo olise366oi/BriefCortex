@@ -55,7 +55,9 @@ export function Briefing() {
 
           <section className="col-span-12 lg:col-span-8 flex flex-col gap-6">
             {uiState === "empty" ? <BriefingEmpty /> : null}
-            {uiState === "loading" ? <BriefingLoading notice={notice} /> : null}
+            {uiState === "loading" ? (
+              <BriefingLoading notice={notice} progress={status?.progress} />
+            ) : null}
             {uiState === "error" ? (
               <BriefingError message={errorMessage} onRetry={retry} />
             ) : null}

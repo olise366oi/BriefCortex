@@ -17,6 +17,10 @@ from app.models.briefing import (
     BriefingJobStatus,
     BriefingListItem,
     BriefingListResponse,
+    BriefingProgress,
+    BriefingProgressArtifact,
+    BriefingProgressStage,
+    BriefingProgressStats,
     BriefingReport,
     BriefingRequest,
     BriefingStatusResponse,
@@ -25,6 +29,8 @@ from app.models.briefing import (
     EvidenceItem,
     EvidenceSummary,
     IncidentalItem,
+    ProgressArtifactKind,
+    PROGRESS_STAGE_LABELS,
 )
 from app.models.fact_base import FactBase, FactItem
 from app.repositories.briefing_repository import BriefingRepository, EvidenceRepository
@@ -32,6 +38,7 @@ from app.services.analysis import generate_briefing_report
 from app.services.cache import DEFAULT_TTL_HOURS as CACHE_TTL_HOURS
 from app.services.cache_invalidation import InvalidationVerdict, check_reuse
 from app.services.evidence_fingerprint import evidence_fingerprint
+from app.services.job_progress import progress_scope
 from app.services.own_profile import ProfileStore, resolve_profile
 from app.services.own_company_scan import scan_own_company
 from app.services.ingestion import _build_company_id, ingest_company_data
@@ -194,184 +201,261 @@ async def _generate_live_report(
         coverage_end,
     )
 
-    fact_base = await ingest_company_data(
-        request,
-        coverage_end=coverage_end,
-        stored_facts=stored_items,
-        stored_opinions=stored_opinion_items,
-        stored_hiring=stored_hiring_items,
-        known_urls=known_urls,
-    )
-
-    def _payload(items):
-        return [
-            {
-                "content": item.content,
-                "source_url": str(item.source_url),
-                "publish_date": item.publish_date,
-            }
-            for item in items
-        ]
-
-    added_facts = evidence.add_many(
-        company_id, _payload(fact_base.hard_facts), kind="hard"
-    )
-    added_opinions = evidence.add_many(
-        company_id, _payload(fact_base.analyst_opinions), kind="opinion"
-    )
-    # Stored facts must equal the fact set the brief was built from. A merge
-    # replaces several tellings with one winner, and leaving the superseded rows
-    # behind is what made a later run reload a different set, miss the evidence
-    # fingerprint and regenerate an unchanged brief.
-    pruned = evidence.keep_only(
-        company_id, [item.content for item in fact_base.hard_facts], kind="hard"
-    )
-    # Postings are evidence too: they reach the analysis, so they belong in the
-    # fingerprint. Leaving them out of the store made every later run look like a
-    # different evidence set (postings 11 → 0) and regenerate an unchanged brief.
-    added_hiring = evidence.add_many(
-        company_id, _payload(fact_base.hiring), kind="hiring"
-    )
-    pruned_hiring = evidence.keep_only(
-        company_id, [item.content for item in fact_base.hiring], kind="hiring"
-    )
-    if pruned or pruned_hiring:
-        logger.info(
-            "Evidence pruned | company_id=%s | superseded_facts=%s "
-            "| superseded_hiring=%s",
-            company_id,
-            pruned,
-            pruned_hiring,
+    with progress_scope(
+        db, record.id, BriefingProgressStage.IDENTIFYING
+    ) as reporter:
+        reporter.emit(
+            headline=f"Resolving {record.company_name}",
+            text=record.company_name,
+            kind=ProgressArtifactKind.QUERY,
+            force=True,
         )
-    if added_hiring:
-        logger.info(
-            "Hiring evidence stored | company_id=%s | new=%s", company_id, added_hiring
+        reporter.set_stage(BriefingProgressStage.GATHERING)
+        fact_base = await ingest_company_data(
+            request,
+            coverage_end=coverage_end,
+            stored_facts=stored_items,
+            stored_opinions=stored_opinion_items,
+            stored_hiring=stored_hiring_items,
+            known_urls=known_urls,
+        )
+        sample = fact_base.hard_facts[0] if fact_base.hard_facts else None
+        source_count = len({str(item.source_url) for item in fact_base.hard_facts})
+        reporter.stage = BriefingProgressStage.STRUCTURING
+        reporter._facts = len(fact_base.hard_facts)
+        reporter._urls = source_count
+        reporter.emit(
+            kind=ProgressArtifactKind.FACT if sample else None,
+            text=sample.content if sample else None,
+            url=str(sample.source_url) if sample else None,
+            headline=(
+                f"Structured {len(fact_base.hard_facts)} facts "
+                f"from {source_count} sources"
+            ),
+            force=True,
+            count=False,
         )
 
-    # URL identity outlives the fact bodies it describes, so a purged article
-    # still counts as read next time instead of being fetched again.
-    tracked = set(known_urls or set())
-    tracked.update(str(item.source_url) for item in fact_base.hard_facts)
-    new_urls = evidence.record_urls(company_id, tracked)
+        def _payload(items):
+            return [
+                {
+                    "content": item.content,
+                    "source_url": str(item.source_url),
+                    "publish_date": item.publish_date,
+                }
+                for item in items
+            ]
 
-    # The watermark records that these days were searched, even if they
-    # produced nothing, so the next run starts after them instead of redoing
-    # the same quiet days.
-    window = compute_evidence_window(
-        record.meeting_time, coverage_end=coverage_end
-    )
-    evidence.record_coverage(company_id, window.fetch_end)
-
-    logger.info(
-        "Evidence stored | company_id=%s | new_facts=%s | new_opinions=%s "
-        "| new_urls=%s | searched_through=%s",
-        company_id,
-        added_facts,
-        added_opinions,
-        new_urls,
-        window.fetch_end,
-    )
-
-    # Keyed on the evidence rather than the calendar. Two runs whose facts match
-    # are the same brief, so the second one skips inference entirely — the
-    # calendar-keyed cache missed whenever a meeting moved by a day even though
-    # nothing about the company had changed.
-    description = getattr(record, "company_description", "") or ""
-    # A profile changes the recommendation, so it is part of what the brief is
-    # derived from. Without it in the fingerprint, two runs that differ only in
-    # whose position the advice is written for would share one cached answer.
-    profile = resolve_profile(
-        _profile_store,
-        getattr(record, "own_profile_name", "") or "",
-        getattr(record, "own_profile_inline", "") or "",
-    )
-    profile_text = profile.to_prompt_block() if profile is not None else ""
-
-    # Our own market position, read only when the caller asked for retrieval. It
-    # is prompt context, not part of the brief's own evidence, so it does not
-    # enter the fingerprint: two briefs on the same counterparty evidence are the
-    # same brief even if our own share price moved overnight.
-    own_block = ""
-    own_company_name = getattr(record, "own_company_name", "") or ""
-    own_company_ticker = getattr(record, "own_company_ticker", "") or ""
-    own_source = getattr(record, "own_company_source", "") or "retrieval"
-    if own_company_name and own_source == "retrieval":
-        snapshot = await scan_own_company(own_company_name, own_company_ticker)
-        own_block = snapshot.to_prompt_block()
-        logger.info(
-            "Own company context | company=%r | quote=%s | headlines=%s | usable=%s",
-            own_company_name,
-            snapshot.quote is not None,
-            len(snapshot.headlines),
-            bool(own_block),
+        added_facts = evidence.add_many(
+            company_id, _payload(fact_base.hard_facts), kind="hard"
         )
-    elif own_company_name and own_source == "internal":
-        # The caller supplies its own material instead of having the market read.
-        # It joins the profile, because both describe our side of the deal.
-        from app.services.internal_material import render_materials, shared_store
-
-        materials = shared_store().list(own_company_name)
-        rendered_materials = render_materials(materials)
-        if rendered_materials:
-            profile_text = "\n\n".join(
-                part for part in (profile_text, rendered_materials) if part
-            )
-        logger.info(
-            "Own company internal material | company=%r | items=%s | chars=%s",
-            own_company_name,
-            len(materials),
-            len(rendered_materials),
+        added_opinions = evidence.add_many(
+            company_id, _payload(fact_base.analyst_opinions), kind="opinion"
         )
-
-    fingerprint = evidence_fingerprint(
-        fact_base, record.meeting_purpose, description, own_profile=profile_text
-    )
-    briefing_repo = BriefingRepository(db)
-    reused = briefing_repo.find_by_fingerprint(record.company_name, fingerprint)
-    if reused is None:
-        logger.info(
-            "Evidence-set cache miss | company=%r | fingerprint=%s | generation runs",
-            record.company_name,
-            fingerprint,
+        # Stored facts must equal the fact set the brief was built from. A merge
+        # replaces several tellings with one winner, and leaving the superseded rows
+        # behind is what made a later run reload a different set, miss the evidence
+        # fingerprint and regenerate an unchanged brief.
+        pruned = evidence.keep_only(
+            company_id, [item.content for item in fact_base.hard_facts], kind="hard"
         )
-    if reused is not None:
-        # Same facts, but they may contradict what the stored brief assumed. A
-        # brief written while the company was hiring is wrong the moment a
-        # layoff is reported, and the fingerprint cannot see that on its own.
-        verdict = check_reuse(reused.evidence, fact_base)
-        if verdict.reusable:
+        # Postings are evidence too: they reach the analysis, so they belong in the
+        # fingerprint. Leaving them out of the store made every later run look like a
+        # different evidence set (postings 11 → 0) and regenerate an unchanged brief.
+        added_hiring = evidence.add_many(
+            company_id, _payload(fact_base.hiring), kind="hiring"
+        )
+        pruned_hiring = evidence.keep_only(
+            company_id, [item.content for item in fact_base.hiring], kind="hiring"
+        )
+        if pruned or pruned_hiring:
             logger.info(
-                "Evidence-set cache hit | id=%s | fingerprint=%s | company=%r | "
-                "skipped_inference=True",
-                reused.id,
-                fingerprint,
-                record.company_name,
+                "Evidence pruned | company_id=%s | superseded_facts=%s "
+                "| superseded_hiring=%s",
+                company_id,
+                pruned,
+                pruned_hiring,
             )
-            return (
-                BriefingReport.model_validate(reused.report),
-                _build_evidence_summary(fact_base),
+        if added_hiring:
+            logger.info(
+                "Hiring evidence stored | company_id=%s | new=%s",
+                company_id,
+                added_hiring,
             )
+
+        # URL identity outlives the fact bodies it describes, so a purged article
+        # still counts as read next time instead of being fetched again.
+        tracked = set(known_urls or set())
+        tracked.update(str(item.source_url) for item in fact_base.hard_facts)
+        new_urls = evidence.record_urls(company_id, tracked)
+
+        # The watermark records that these days were searched, even if they
+        # produced nothing, so the next run starts after them instead of redoing
+        # the same quiet days.
+        window = compute_evidence_window(
+            record.meeting_time, coverage_end=coverage_end
+        )
+        evidence.record_coverage(company_id, window.fetch_end)
 
         logger.info(
-            "Evidence-set cache invalidated | id=%s | company=%r | reason=%s",
-            reused.id,
-            record.company_name,
-            verdict.reason,
+            "Evidence stored | company_id=%s | new_facts=%s | new_opinions=%s "
+            "| new_urls=%s | searched_through=%s",
+            company_id,
+            added_facts,
+            added_opinions,
+            new_urls,
+            window.fetch_end,
         )
 
-    report = await generate_briefing_report(
-        fact_base=fact_base,
-        meeting_purpose=record.meeting_purpose,
-        previous=_previous_report_for(
-            briefing_repo, record.company_name, record.id
-        ),
-        company=record.company_name,
-        description=description,
-        own_profile=profile_text,
-        own_company_block=own_block,
-    )
-    briefing_repo.update(record.id, evidence_fingerprint=fingerprint)
-    return report, _build_evidence_summary(fact_base)
+        # Keyed on the evidence rather than the calendar. Two runs whose facts match
+        # are the same brief, so the second one skips inference entirely — the
+        # calendar-keyed cache missed whenever a meeting moved by a day even though
+        # nothing about the company had changed.
+        description = getattr(record, "company_description", "") or ""
+        # A profile changes the recommendation, so it is part of what the brief is
+        # derived from. Without it in the fingerprint, two runs that differ only in
+        # whose position the advice is written for would share one cached answer.
+        profile = resolve_profile(
+            _profile_store,
+            getattr(record, "own_profile_name", "") or "",
+            getattr(record, "own_profile_inline", "") or "",
+        )
+        profile_text = profile.to_prompt_block() if profile is not None else ""
+
+        # Our own market position, read only when the caller asked for retrieval. It
+        # is prompt context, not part of the brief's own evidence, so it does not
+        # enter the fingerprint: two briefs on the same counterparty evidence are the
+        # same brief even if our own share price moved overnight.
+        own_block = ""
+        own_company_name = getattr(record, "own_company_name", "") or ""
+        own_company_ticker = getattr(record, "own_company_ticker", "") or ""
+        own_source = getattr(record, "own_company_source", "") or "retrieval"
+        if own_company_name and own_source == "retrieval":
+            snapshot = await scan_own_company(own_company_name, own_company_ticker)
+            own_block = snapshot.to_prompt_block()
+            logger.info(
+                "Own company context | company=%r | quote=%s | headlines=%s | usable=%s",
+                own_company_name,
+                snapshot.quote is not None,
+                len(snapshot.headlines),
+                bool(own_block),
+            )
+        elif own_company_name and own_source == "internal":
+            # The caller supplies its own material instead of having the market read.
+            # It joins the profile, because both describe our side of the deal.
+            from app.services.internal_material import render_materials, shared_store
+
+            materials = shared_store().list(own_company_name)
+            rendered_materials = render_materials(materials)
+            if rendered_materials:
+                profile_text = "\n\n".join(
+                    part for part in (profile_text, rendered_materials) if part
+                )
+            logger.info(
+                "Own company internal material | company=%r | items=%s | chars=%s",
+                own_company_name,
+                len(materials),
+                len(rendered_materials),
+            )
+
+        fingerprint = evidence_fingerprint(
+            fact_base, record.meeting_purpose, description, own_profile=profile_text
+        )
+        briefing_repo = BriefingRepository(db)
+        reused = briefing_repo.find_by_fingerprint(record.company_name, fingerprint)
+        if reused is None:
+            logger.info(
+                "Evidence-set cache miss | company=%r | fingerprint=%s | generation runs",
+                record.company_name,
+                fingerprint,
+            )
+        if reused is not None:
+            # Same facts, but they may contradict what the stored brief assumed. A
+            # brief written while the company was hiring is wrong the moment a
+            # layoff is reported, and the fingerprint cannot see that on its own.
+            verdict = check_reuse(reused.evidence, fact_base)
+            if verdict.reusable:
+                logger.info(
+                    "Evidence-set cache hit | id=%s | fingerprint=%s | company=%r | "
+                    "skipped_inference=True",
+                    reused.id,
+                    fingerprint,
+                    record.company_name,
+                )
+                reporter.stage = BriefingProgressStage.REUSING
+                sample_fact = (
+                    fact_base.hard_facts[0].content if fact_base.hard_facts else None
+                )
+                reporter.emit(
+                    kind=ProgressArtifactKind.FACT if sample_fact else None,
+                    text=sample_fact,
+                    url=(
+                        str(fact_base.hard_facts[0].source_url)
+                        if fact_base.hard_facts
+                        else None
+                    ),
+                    headline="Same evidence as an earlier brief — skipping model calls",
+                    force=True,
+                    count=False,
+                )
+                return (
+                    BriefingReport.model_validate(reused.report),
+                    _build_evidence_summary(fact_base),
+                )
+
+            logger.info(
+                "Evidence-set cache invalidated | id=%s | company=%r | reason=%s",
+                reused.id,
+                record.company_name,
+                verdict.reason,
+            )
+
+        purpose = (record.meeting_purpose or "").strip()
+        purpose_clip = " ".join(purpose.split())[:80]
+
+        def _on_write_progress(
+            stage: BriefingProgressStage, detail: Optional[str] = None
+        ) -> None:
+            sample_fact = (
+                fact_base.hard_facts[0] if fact_base.hard_facts else None
+            )
+            headlines = {
+                BriefingProgressStage.WRITING_FINDINGS: (
+                    f"Reading {len(fact_base.hard_facts)} facts into the brief"
+                ),
+                BriefingProgressStage.WRITING_ANALYSIS: (
+                    "Weighing findings against the meeting objective"
+                ),
+                BriefingProgressStage.WRITING_RECOMMENDATION: (
+                    f"Drafting asks for {purpose_clip}"
+                    if purpose_clip
+                    else "Drafting the recommendation"
+                ),
+            }
+            reporter.stage = stage
+            reporter.emit(
+                kind=ProgressArtifactKind.FACT if sample_fact else None,
+                text=detail or (sample_fact.content if sample_fact else None),
+                url=str(sample_fact.source_url) if sample_fact else None,
+                headline=headlines.get(stage, PROGRESS_STAGE_LABELS[stage]),
+                force=True,
+                count=False,
+            )
+
+        report = await generate_briefing_report(
+            fact_base=fact_base,
+            meeting_purpose=record.meeting_purpose,
+            previous=_previous_report_for(
+                briefing_repo, record.company_name, record.id
+            ),
+            company=record.company_name,
+            description=description,
+            own_profile=profile_text,
+            own_company_block=own_block,
+            on_progress=_on_write_progress,
+        )
+        briefing_repo.update(record.id, evidence_fingerprint=fingerprint)
+        return report, _build_evidence_summary(fact_base)
 
 
 def _build_evidence_summary(fact_base: FactBase) -> EvidenceSummary:
@@ -444,6 +528,52 @@ def _build_evidence_summary(fact_base: FactBase) -> EvidenceSummary:
     )
 
 
+def _progress_payload(
+    stage: BriefingProgressStage,
+    detail: Optional[str] = None,
+    *,
+    label: Optional[str] = None,
+    headline: Optional[str] = None,
+    artifact: Optional[BriefingProgressArtifact] = None,
+    stats: Optional[BriefingProgressStats] = None,
+) -> dict:
+    """Build the JSON blob stored on the briefing row for one stage."""
+    return BriefingProgress(
+        stage=stage,
+        label=label or PROGRESS_STAGE_LABELS[stage],
+        headline=headline or detail,
+        artifact=artifact,
+        stats=stats,
+        detail=detail,
+        updated_at=datetime.now(timezone.utc),
+    ).model_dump(mode="json")
+
+
+def _set_progress(
+    db: Session,
+    briefing_id: uuid.UUID,
+    stage: BriefingProgressStage,
+    detail: Optional[str] = None,
+    *,
+    label: Optional[str] = None,
+    headline: Optional[str] = None,
+    artifact: Optional[BriefingProgressArtifact] = None,
+    stats: Optional[BriefingProgressStats] = None,
+) -> None:
+    """Commit the current stage so a poll can read it mid-run."""
+    BriefingRepository(db).update(
+        briefing_id,
+        progress=_progress_payload(
+            stage,
+            detail,
+            label=label,
+            headline=headline,
+            artifact=artifact,
+            stats=stats,
+        ),
+    )
+
+
 def _to_status_response(record: BriefingRecord) -> BriefingStatusResponse:
     report = None
     if record.report is not None:
@@ -453,6 +583,15 @@ def _to_status_response(record: BriefingRecord) -> BriefingStatusResponse:
     if record.evidence is not None:
         evidence = EvidenceSummary.model_validate(record.evidence)
 
+    progress = None
+    if record.progress is not None:
+        try:
+            progress = BriefingProgress.model_validate(record.progress)
+        except Exception as exc:
+            logger.warning(
+                "Progress payload unreadable | id=%s | %s", record.id, exc
+            )
+
     return BriefingStatusResponse(
         id=record.id,
         status=BriefingJobStatus(record.status),
@@ -461,6 +600,7 @@ def _to_status_response(record: BriefingRecord) -> BriefingStatusResponse:
         meeting_purpose=record.meeting_purpose,
         report=report,
         evidence=evidence,
+        progress=progress,
         error=record.error,
         created_at=record.created_at,
         updated_at=record.updated_at,
@@ -478,16 +618,117 @@ def _to_list_item(record: BriefingRecord) -> BriefingListItem:
     )
 
 
+async def _run_mock_with_progress(
+    db: Session,
+    briefing_id: uuid.UUID,
+    delay_seconds: float,
+) -> None:
+    """Advance through stages with sample artifacts so mock mode exercises the UI."""
+    samples = (
+        (
+            BriefingProgressStage.IDENTIFYING,
+            "Resolving sample company",
+            BriefingProgressArtifact(
+                kind=ProgressArtifactKind.QUERY, text="NIO Inc."
+            ),
+            None,
+        ),
+        (
+            BriefingProgressStage.GATHERING,
+            "Reading article",
+            BriefingProgressArtifact(
+                kind=ProgressArtifactKind.URL,
+                url="https://www.reuters.com/example/nio-earnings",
+                title="NIO reports quarterly results",
+            ),
+            BriefingProgressStats(round=1, urls=3, facts=0),
+        ),
+        (
+            BriefingProgressStage.GATHERING,
+            "Found a fact",
+            BriefingProgressArtifact(
+                kind=ProgressArtifactKind.FACT,
+                url="https://www.reuters.com/example/nio-earnings",
+                text="NIO delivered 31,518 vehicles in March, up 30.5% year over year.",
+            ),
+            BriefingProgressStats(round=1, urls=3, facts=2),
+        ),
+        (
+            BriefingProgressStage.STRUCTURING,
+            "Structured 12 facts from 5 sources",
+            BriefingProgressArtifact(
+                kind=ProgressArtifactKind.FACT,
+                url="https://www.reuters.com/example/nio-earnings",
+                text="NIO delivered 31,518 vehicles in March, up 30.5% year over year.",
+            ),
+            BriefingProgressStats(urls=5, facts=12),
+        ),
+        (
+            BriefingProgressStage.WRITING_FINDINGS,
+            "Reading 12 facts into the brief",
+            BriefingProgressArtifact(
+                kind=ProgressArtifactKind.FACT,
+                text="NIO delivered 31,518 vehicles in March, up 30.5% year over year.",
+                url="https://www.reuters.com/example/nio-earnings",
+            ),
+            BriefingProgressStats(facts=12),
+        ),
+        (
+            BriefingProgressStage.WRITING_ANALYSIS,
+            "Weighing findings against the meeting objective",
+            BriefingProgressArtifact(
+                kind=ProgressArtifactKind.FACT,
+                text="NIO delivered 31,518 vehicles in March, up 30.5% year over year.",
+                url="https://www.reuters.com/example/nio-earnings",
+            ),
+            BriefingProgressStats(facts=12),
+        ),
+        (
+            BriefingProgressStage.WRITING_RECOMMENDATION,
+            "Drafting the recommendation",
+            BriefingProgressArtifact(
+                kind=ProgressArtifactKind.FACT,
+                text="NIO delivered 31,518 vehicles in March, up 30.5% year over year.",
+                url="https://www.reuters.com/example/nio-earnings",
+            ),
+            BriefingProgressStats(facts=12),
+        ),
+    )
+    step = max(delay_seconds / len(samples), 0.05)
+    for stage, headline, artifact, stats in samples:
+        detail_bits = [headline]
+        if artifact.text:
+            detail_bits.append(artifact.text)
+        elif artifact.url:
+            detail_bits.append(artifact.url)
+        _set_progress(
+            db,
+            briefing_id,
+            stage,
+            detail=" · ".join(detail_bits),
+            headline=headline,
+            artifact=artifact,
+            stats=stats,
+        )
+        await asyncio.sleep(step)
+
+
 async def _process_job(briefing_id: uuid.UUID, settings: Settings) -> None:
     db = SessionLocal()
     repo = BriefingRepository(db)
     try:
-        record = repo.update(briefing_id, status=BriefingJobStatus.PROCESSING.value)
+        record = repo.update(
+            briefing_id,
+            status=BriefingJobStatus.PROCESSING.value,
+            progress=_progress_payload(BriefingProgressStage.IDENTIFYING),
+        )
         if record is None:
             return
 
         if settings.MOCK_DATA:
-            await asyncio.sleep(settings.MOCK_PROCESSING_DELAY_SECONDS)
+            await _run_mock_with_progress(
+                db, briefing_id, settings.MOCK_PROCESSING_DELAY_SECONDS
+            )
             report = _load_mock_report(record.company_name)
             evidence = None
         else:
@@ -512,6 +753,8 @@ async def _process_job(briefing_id: uuid.UUID, settings: Settings) -> None:
             status=BriefingJobStatus.COMPLETED.value,
             report=report.model_dump(mode="json"),
             evidence=evidence.model_dump(mode="json") if evidence else None,
+            # Last stage stays readable on the completed row for debugging; the
+            # UI treats terminal status as authoritative.
         )
     except Exception:
         # The traceback goes to the log; the stored message stays safe to show.
@@ -655,6 +898,7 @@ async def create_briefing(db: Session, request: BriefingRequest) -> uuid.UUID:
         own_company_name=request.own_company_name,
         own_company_ticker=request.own_company_ticker,
         own_company_source=request.own_company_source,
+        progress=_progress_payload(BriefingProgressStage.QUEUED),
     )
 
     _spawn_job(record.id, settings)
